@@ -1,0 +1,231 @@
+---
+title: "Missing-Data-Analysis"
+author: "Ed Morrison"
+date: "2026-03-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### Load HBAT data sets
+
+```{r}
+library(haven)
+HBAT_Dataset <- read_sav("/Users/morrisoe/Library/CloudStorage/OneDrive-PaceUniversity/DPS876/HBAT/HBAT.sav")
+HBAT_Missing <- read_sav("/Users/morrisoe/Library/CloudStorage/OneDrive-PaceUniversity/DPS876/HBAT/HBAT_MISSING.sav")
+```
+
+# Missing data analysis
+
+**Section 1 — Type of Missing Data** Reveals *which* variables have missingness and *what patterns* exist (e.g., monotone vs. arbitrary). `md.pattern()` and `aggr()` show which combinations of variables are missing together.
+
+**Section 2 — Extent of Missing Data** Quantifies missingness at the cell, variable, and case level — both as raw counts and percentages. The heatmap and upset plot make the scope immediately visual.
+
+**Section 3 — Diagnosing Randomness**
+
+| Test | What it tells you |
+|------------------------------------|------------------------------------|
+| **Little's MCAR test** | Whether missingness is completely random (MCAR) |
+| **t-tests** | Whether observed values differ by missingness group (suggests MAR) |
+| **Shadow matrix correlations** | Strength of relationship between values and missingness patterns |
+| **`gg_miss_fct()` / `geom_miss_point()`** | Visual confirmation of MAR/MNAR patterns |
+
+```{r}
+# Install and load required packages} 
+install.packages(c("mice", "VIM", "naniar", "ggplot2", "dplyr", "tidyr"))
+library(mice)
+library(VIM)
+library(naniar)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+```
+
+## Section 1: Type of Missing Data
+
+Basic structure and summary to spot NAs.
+
+### Interpretation of mice::md.pattern:
+
+-   the left column is count of cases with this pattern
+-   the right column is the count of missing variables for that pattern
+-   a 0 in the table cell means the datapoint is missing
+-   the bottom row is the missing count per variable
+
+#### Key Things to Look For
+
+1.  How many complete cases do you have? The top row always shows complete cases — if this number is very low relative to your total N, missingness is a serious concern.
+
+2.  Are variables missing together (co-missingness)? If the same variables repeatedly appear as 0 in the same rows, their missingness is linked — a signal of MAR rather than MCAR.
+
+3.  Which variable has the most missing? The bottom row column totals rank this directly. A general rule of thumb is that \>10–15% missing on a variable warrants serious attention.
+
+4.  How many distinct patterns exist? Few patterns (2–3 rows) = simple, manageable missingness. Many patterns (10+ rows) = complex, scattered missingness that's harder to handle.
+
+### Interpretation of aggr
+
+*Left figure*
+
+\- Each \*\*bar represents one variable\*\* - \*\*Bar height = proportion of missing values\*\* for that variable - \*\*Red = missing\*\*, \*\*Blue = observed\*\* - Variables are sorted from most to least missing (when \`sortVars = TRUE\`) - The \*\*numbers on or above bars\*\* show the exact proportion (e.g. 0.15 = 15% missing)
+
+\*\*What to look for:\*\* - Tall red bars = high missingness, needs attention - All blue bars = no missing data in that variable - A quick visual ranking of which variables are most problematic
+
+*Right figure*
+
+\- \*\*Each row = a unique combination of missing/observed values\*\* - \*\*Blue cell = variable is observed\*\* in that pattern - \*\*Red cell = variable is missing\*\* in that pattern - \*\*The bar on the right side of each row\*\* shows what proportion of your cases follow that pattern - \*\*Rows are sorted\*\* by frequency
+
+#### Key Things to Look For
+
+| What you see | What it means |
+|------------------------------------|------------------------------------|
+| One dominant blue row at top | Most cases are complete — good sign |
+| Many rows with red cells | Complex, scattered missingness |
+| Same variables red together across multiple rows | Those variables have **linked missingness** (MAR clue) |
+| A single variable with a tall left bar AND frequent red in right panel | That variable is your biggest missing data problem |
+| Lots of rows with small bars on the right | Missingness is spread erratically across many unique patterns |
+
+### The Two Plots Work Together
+
+The left bar chart tells you how much is missing per variable, and the right pattern matrix tells you where and how the missingness co-occurs across cases. You always need both to get the full picture — a variable can look minor on the left but be part of a problematic co-missing pattern on the right.
+
+```{r}
+str(HBAT_Missing)
+summary(HBAT_Missing)
+
+# Show which variables contain missing values
+sapply(HBAT_Missing, function(x) any(is.na(x)))
+
+# Frequency table of missing values per variable
+miss_var_summary(HBAT_Missing)       # naniar: counts & % per variable
+miss_case_summary(HBAT_Missing)      # naniar: counts & % per row/case
+
+# Visualize missingness pattern (which combos of variables are missing together)
+md.pattern(HBAT_Missing, rotate.names = TRUE)   # mice
+aggr(HBAT_Missing,                              # VIM
+     col   = c("steelblue", "red"),
+     numbers = TRUE,
+     sortVars = TRUE,
+     labels  = names(HBAT_Missing),
+     cex.axis = 0.7,
+     gap = 3,
+     ylab = c("Missing Data Pattern", "Combinations"))
+```
+
+## Section 2: Extent of missing data
+
+```{r}
+# --- Overall extent ---
+n_miss(HBAT_Missing)          # total number of missing cells
+n_complete(HBAT_Missing)      # total number of complete cells
+prop_miss(HBAT_Missing)       # proportion of ALL cells that are missing
+prop_complete(HBAT_Missing)   # proportion of ALL cells that are complete
+
+# --- By variable ---
+pct_miss_var <- HBAT_Missing %>%
+  summarise(across(everything(), ~ mean(is.na(.)) * 100)) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Pct_Missing") %>%
+  arrange(desc(Pct_Missing))
+
+print(pct_miss_var)
+
+# --- By case/row ---
+HBAT_Missing$miss_count <- rowSums(is.na(HBAT_Missing))
+table(HBAT_Missing$miss_count)          # how many cases have 0, 1, 2 ... missing values
+prop.table(table(HBAT_Missing$miss_count)) * 100
+
+# --- Visualization: % missing per variable ---
+gg_miss_var(HBAT_Missing, show_pct = TRUE) +
+  labs(title = "Percentage of Missing Values by Variable")
+
+# --- Heatmap of missingness across cases and variables ---
+vis_miss(HBAT_Missing, sort_miss = TRUE) +
+  labs(title = "Missingness Heatmap")
+
+# --- Upset plot: co-occurrence of missingness across variables ---
+gg_miss_upset(HBAT_Missing)
+```
+
+## Section 3: Diagnosing randomness of missing data
+
+Goal: determine if data is MCAR, MAR, or MNAR
+
+### 3a. Little's MCAR Test
+
+H0: data is Missing Completely At Random (MCAR)
+
+p \> 0.05 → fail to reject MCAR; p \< 0.05 → data is NOT MCAR (MAR or MNAR)
+
+```{r}
+install.packages("naniar")   # already loaded, but mcar_test is in naniar
+mcar_test(HBAT_Missing)
+```
+
+### 3b. t-tests: compare observed vs. missing groups
+
+***NOTE:: need to edit variables in this section for it to run properly***
+
+Create a binary indicator (1 = missing, 0 = observed) for each variable, then test whether OTHER variables differ significantly between the two groups.
+
+```{r}
+missing_indicators <- as.data.frame(is.na(HBAT_Missing)) * 1
+colnames(missing_indicators) <- paste0(colnames(HBAT_Missing), "_miss")
+
+# Example: test whether x6 values differ based on missingness in x5
+#t.test(HBAT_Missing$x6 ~ missing_indicators$x5_miss)
+t.test(HBAT_Missing$V8 ~ missing_indicators$V2_miss)
+
+# Loop version — test all numeric variables against each missing indicator
+numeric_vars <- names(select_if(HBAT_Missing, is.numeric))
+
+for (miss_var in colnames(missing_indicators)) {
+  indicator <- missing_indicators[[miss_var]]
+  if (length(unique(indicator)) < 2) next   # skip if no missing in that var
+  cat("\n--- Missing indicator:", miss_var, "---\n")
+  for (num_var in numeric_vars) {
+    result <- tryCatch(
+      t.test(HBAT_Missing[[num_var]] ~ indicator),
+      error = function(e) NULL
+    )
+    if (!is.null(result) && result$p.value < 0.05) {
+      cat(sprintf("  %s differs significantly (p = %.4f)\n",
+                  num_var, result$p.value))
+    }
+  }
+}
+```
+
+### 3c. Shadow matrix correlation
+
+Correlate missingness indicators with observed variable values High correlations suggest MAR; patterns suggest possible MNAR
+
+```{r}
+shadow <- as.data.frame(is.na(HBAT_Missing)) * 1
+colnames(shadow) <- paste0(colnames(HBAT_Missing), "_NA")
+
+combined  <- bind_cols(select_if(HBAT_Missing, is.numeric), shadow)
+cor_matrix <- cor(combined, use = "pairwise.complete.obs")
+
+# View correlations between observed values and NA indicators only
+na_cols  <- grep("_NA$", colnames(cor_matrix), value = TRUE)
+obs_cols <- setdiff(colnames(cor_matrix), na_cols)
+cor_matrix[obs_cols, na_cols]
+```
+
+### 3d. Visualize: missingness vs. observed values (MAR check)
+
+***NOTE:: need to edit variables in this section for it to run properly***
+
+If distributions differ based on missingness in another variable → suggests MAR
+
+```{r}
+gg_miss_fct(HBAT_Missing, fct = x1) +   # replace x1 with a key grouping variable
+  labs(title = "Missingness by Factor Level of x1")
+
+# Scatter with missingness highlighted
+ggplot(HBAT_Missing, aes(x = x6, y = x7)) +   # replace x6, x7 as appropriate
+  geom_miss_point() +
+  labs(title  = "Scatter Plot Highlighting Missing Values",
+       colour = "Missing")
+```
