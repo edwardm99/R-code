@@ -1,0 +1,765 @@
+---
+title: "Outlier-analysis"
+author: "Ed Morrison"
+date: "2026-03-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Outlier analysis
+
+Section 1 — Univariate Outliers
+
+Z-Score flags any observation where \|z\| \> 3 IQR method flags values beyond 1.5× the interquartile range (the standard boxplot rule) Boxplots and histograms with density overlays are generated for every variable
+
+Section 2 — Bivariate Outliers
+
+Scatterplot matrix via GGally::ggpairs() to visually spot bivariate anomalies Leverage (hat values) — identifies observations with unusual predictor combinations (threshold: 2(p+1)/n) Studentized residuals — flags observations with large residuals (\|t\| \> 2) Cook's Distance — identifies influential observations (threshold: 4/n) car::influencePlot() combines all three in one visual
+
+Section 3 — Multivariate Outliers
+
+Mahalanobis Distance — chi-square test with p \< .001 cutoff; accounts for correlations among all variables simultaneously Robust MCD-based Mahalanobis — via covMcd() from robustbase, resistant to masking effects when multiple outliers cluster together
+
+Section 4 — Assumption Tests AssumptionTests UsedNormalityShapiro-Wilk, K-S, Anderson-Darling, skewness/kurtosis, Q-Q plotsHomoscedasticityBreusch-Pagan, White's Test, Residuals vs. Fitted plotLinearityRainbow Test, Ramsey RESET, Component+Residual plots, Added-Variable plotsIndependenceDurbin-Watson, Breusch-Godfrey, Ljung-Box, ACF/PACF plots
+
+Section 5 prints a clean summary table showing which assumptions are violated, with a ✓/⚠ flag for each test.Hbat outlier analysisCode.
+
+```{r}
+# --- INSTALL & LOAD REQUIRED PACKAGES ----------------------------------------
+packages <- c("tidyverse", "car", "MVN", "lmtest", "nortest", "moments",
+              "ggplot2", "GGally", "ggExtra", "olsrr", "tseries", "robustbase")
+
+installed <- packages %in% rownames(installed.packages())
+if (any(!installed)) install.packages(packages[!installed])
+
+lapply(packages, library, character.only = TRUE)
+
+# --- LOAD DATASET ------------------------------------------------------------
+HBAT <- read_sav("/Users/morrisoe/Library/CloudStorage/OneDrive-PaceUniversity/DPS876/HBAT/HBAT.sav")
+#HBAT_num <- HBAT %>% select(where(is.float))
+HBAT_num <- subset(HBAT, select = -c(x1, x2, x3, x4, x5, x20, x21, x22, x23))
+cat("=============================================================\n")
+cat("  HBAT DATASET OVERVIEW\n")
+cat("=============================================================\n")
+cat("Dimensions:", nrow(HBAT_num), "rows x", ncol(HBAT_num), "columns\n")
+print(summary(HBAT_num))
+```
+
+## Section 1. Univariate outlier identification
+
+### 1A. Z-Score Method (\|z\| \> 3.0 flags outlier)
+
+```{r}
+# --- 1A. SD beyond 2.5 and Z-Score Method (|z| > 3.0 flags outlier) ----------------------------
+cat("\n--- 1A. SD beyond 2.5 ---\n")
+# Flag outliers directly in the dataframe (TRUE/FALSE columns)
+outlier_flags <- as.data.frame(sapply(HBAT_num, function(x) {
+  abs(scale(x)) > 2.5
+}))
+
+# Count how many outliers per variable
+colSums(outlier_flags, na.rm = TRUE)
+
+# See which rows are outliers on ANY variable
+any_outlier_rows <- which(rowSums(outlier_flags, na.rm = TRUE) > 0)
+HBAT_num[any_outlier_rows, ]
+outlier_flags[any_outlier_rows, ]
+
+cat("\n--- 1A. Z-Score Method (threshold: |z| > 3) ---\n")
+
+z_scores <- as.data.frame(scale(HBAT_num))
+
+z_outliers <- lapply(names(z_scores), function(var) {
+  idx <- which(abs(z_scores[[var]]) > 2.5)
+  if (length(idx) > 0) {
+    data.frame(Variable = var, Row = idx,
+               Value = HBAT_num[[var]][idx],
+               Z_Score = round(z_scores[[var]][idx], 2.5))
+  }
+})
+z_outliers_df <- do.call(rbind, Filter(Negate(is.null), z_outliers))
+
+if (nrow(z_outliers_df) > 0) {
+  print(z_outliers_df)
+} else {
+  cat("No univariate outliers detected via Z-Score.\n")
+}
+```
+
+### 1B. IQR / Boxplot Method
+
+```{r}
+cat("\n--- 1B. IQR Method (threshold: 1.5 * IQR) ---\n")
+
+iqr_outliers <- lapply(names(HBAT_num), function(var) {
+  x   <- HBAT_num[[var]]
+  Q1  <- quantile(x, 0.25, na.rm = TRUE)
+  Q3  <- quantile(x, 0.75, na.rm = TRUE)
+  IQR_val <- IQR(x, na.rm = TRUE)
+  lower <- Q1 - 1.5 * IQR_val
+  upper <- Q3 + 1.5 * IQR_val
+  idx   <- which(x < lower | x > upper)
+  if (length(idx) > 0) {
+    data.frame(Variable = var, Row = idx,
+               Value = x[idx],
+               Lower_Fence = round(lower, 3),
+               Upper_Fence = round(upper, 3))
+  }
+})
+iqr_outliers_df <- do.call(rbind, Filter(Negate(is.null), iqr_outliers))
+
+if (nrow(iqr_outliers_df) > 0) {
+  print(iqr_outliers_df)
+} else {
+  cat("No univariate outliers detected via IQR.\n")
+}
+```
+
+### 1C. Generating Boxplots
+
+```{r}
+cat("\n--- 1C. Generating Boxplots ---\n")
+
+HBAT_long <- HBAT_num %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value")
+
+print(
+  ggplot(HBAT_long, aes(x = Variable, y = Value)) +
+    geom_boxplot(fill = "steelblue", outlier.colour = "red",
+                 outlier.shape = 16, outlier.size = 2) +
+    theme_minimal(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(title = "Univariate Boxplots — HBAT",
+         subtitle = "Red dots indicate potential outliers",
+         x = NULL, y = "Value")
+)
+```
+
+### 1D. Histogram + Density per Variable
+
+```{r}
+for (var in names(HBAT_num)) {
+  p <- ggplot(HBAT_num, aes_string(x = var)) +
+    geom_histogram(aes(y = ..density..), bins = 20,
+                   fill = "steelblue", color = "white", alpha = 0.7) +
+    geom_density(color = "red", linewidth = 1) +
+    theme_minimal() +
+    labs(title = paste("Distribution of", var))
+  print(p)
+}
+```
+
+## Section 2. Bivariate outlier identification
+
+### 2A. Scatterplot Matrices
+
+```{r}
+cat("\n--- 2A. Scatterplot Matrix for all variable pairs (GGally) ---\n")
+print(
+  ggpairs(HBAT_num,
+          upper = list(continuous = wrap("cor", size = 3)),
+          lower = list(continuous = wrap("points", alpha = 0.4, size = 0.8)),
+          diag  = list(continuous = wrap("densityDiag")),
+          title = "Bivariate Scatterplot Matrix — HBAT")
+)
+```
+
+How to read the panels for outliers and assumptions:
+
+Outliers — points sitting far from both lines, especially isolated dots in corners
+
+Linearity — if the dotted LOESS line curves noticeably away from the red line, the relationship is nonlinear
+
+Homoscedasticity — the vertical spread of points around the line should stay roughly equal across all x values; a funnel shape signals a violation
+
+Influential points — a single point pulling the red line sharply toward it is likely a high-leverage outlier
+
+```{r}
+cat("\n--- 2A. DV vs Each IV Scatterplot (Pairwise Only) ---\n")
+
+# Define your dependent and independent variables
+dv  <- "x19"      # <-- replace with your actual DV name
+ivs <- names(HBAT_num)[names(HBAT_num) != dv]   # all other vars as IVs
+
+# Build a long dataframe: one row per DV-IV pair
+scatter_data <- lapply(ivs, function(iv) {
+  data.frame(
+    IV_name = iv,
+    IV_value = HBAT_num[[iv]],
+    DV_value = HBAT_num[[dv]]
+  )
+})
+scatter_long <- do.call(rbind, scatter_data)
+
+# Plot all DV-IV pairs in a faceted grid
+ggplot(scatter_long, aes(x = IV_value, y = DV_value)) +
+  geom_point(alpha = 0.5, color = "steelblue", size = 1.5) +
+  geom_smooth(method = "lm",  color = "red",    se = TRUE, linewidth = 0.8) +
+  geom_smooth(method = "loess", color = "green", se = FALSE,
+              linetype = "dashed", linewidth = 0.8) +
+  facet_wrap(~ IV_name, scales = "free_x") +
+  theme_minimal(base_size = 11) +
+  labs(
+    title    = paste("Scatterplots:", dv, "vs. Each Independent Variable"),
+    subtitle = "Red = linear fit  |  Green dashed = LOESS (nonlinear trend)",
+    x        = "Independent Variable Value",
+    y        = paste("DV:", dv)
+  )
+```
+
+The 95% confidence ellipse (stat_ellipse) assumes a bivariate normal distribution and draws the boundary within which 95% of observations are expected to fall. Here's how to use it for outlier detection:
+
+| What you see | What it means |
+|------------------------------------|------------------------------------|
+| Points **inside** the ellipse | Normal observations within the expected bivariate range |
+| Points **outside** the ellipse | Potential bivariate outliers — unusual combination of IV + DV values |
+| Ellipse is **tilted** | IV and DV are correlated (slope of tilt matches direction) |
+| Ellipse is **circular** | Little to no correlation between that IV and DV |
+| Ellipse is **very narrow** | Strong linear relationship |
+
+Points that fall outside the ellipse but close to the linear fit line are less concerning — they are extreme but consistent with the trend. The most problematic outliers are points that fall outside the ellipse AND away from the red line, as these deviate from both the overall distribution and the linear relationship.
+
+```{r}
+cat("\n--- 2A. DV (x-axis) vs Each IV (y-axis) with 95% Confidence Ellipse ---\n")
+
+# Plot with DV on x-axis, IV on y-axis
+ggplot(scatter_long, aes(x = DV_value, y = IV_value)) +
+  geom_point(alpha = 0.5, color = "steelblue", size = 1.5) +
+  geom_smooth(method = "lm", color = "red", se = TRUE, linewidth = 0.8) +
+  stat_ellipse(level = 0.95, color = "darkgreen",
+               linetype = "dashed", linewidth = 0.8) +
+  facet_wrap(~ IV_name, scales = "free_y") +
+  theme_minimal(base_size = 11) +
+  labs(
+    title    = paste("Scatterplots:", dv, "vs. Each Independent Variable"),
+    subtitle = "Red = linear fit  |  Green dashed = 95% confidence ellipse",
+    x        = paste("DV:", dv),
+    y        = "Independent Variable Value"
+  )
+```
+
+### 2B. Leverage & Studentized Residuals (regression-based)
+
+Uses the first numeric column as DV; adjust as needed
+
+```{r}
+# Define your dependent and independent variables.  Two options below: use the first variables, or put in DV by name.
+
+# --- use the first variable as the DV ---
+#dv  <- names(HBAT_num)[1]
+#ivs <- names(HBAT_num)[-1]
+
+# --- select DV by name ---
+dv  <- "x19"      # <-- replace with your actual DV name
+ivs <- names(HBAT_num)[names(HBAT_num) != dv]   # all other vars as IVs
+
+formula_str <- paste(dv, "~", paste(ivs, collapse = " + "))
+model <- lm(as.formula(formula_str), data = HBAT_num)
+
+cat("\n--- 2B. Leverage Points (hat values > 2*(p+1)/n) ---\n")
+hat_vals  <- hatvalues(model)
+n <- nrow(HBAT_num)
+p <- length(ivs)
+leverage_threshold <- 2 * (p + 1) / n
+high_leverage <- which(hat_vals > leverage_threshold)
+cat("Leverage threshold:", round(leverage_threshold, 4), "\n")
+if (length(high_leverage) > 0) {
+  print(data.frame(Row = high_leverage,
+                   Hat_Value = round(hat_vals[high_leverage], 4)))
+} else {
+  cat("No high-leverage points detected.\n")
+}
+
+cat("\n--- 2B. Studentized Residuals (|t| > 2) ---\n")
+stud_resid <- rstudent(model)
+outliers_resid <- which(abs(stud_resid) > 2)
+if (length(outliers_resid) > 0) {
+  print(data.frame(Row = outliers_resid,
+                   Studentized_Residual = round(stud_resid[outliers_resid], 4)))
+} else {
+  cat("No outliers detected via studentized residuals.\n")
+}
+```
+
+### 2C. Cook's Distance (influential observations)
+
+```{r}
+cat("\n--- 2C. Cook's Distance (threshold: 4/n) ---\n")
+cooks  <- cooks.distance(model)
+cook_threshold <- 4 / n
+high_cooks <- which(cooks > cook_threshold)
+if (length(high_cooks) > 0) {
+  print(data.frame(Row = high_cooks,
+                   Cooks_D = round(cooks[high_cooks], 6)))
+} else {
+  cat("No influential observations detected via Cook's Distance.\n")
+}
+
+# Visual: Influence plot (leverage vs. studentized residuals)
+car::influencePlot(model,
+                   main = "Influence Plot\n(Size = Cook's Distance)",
+                   sub  = "High leverage AND large residuals are most concerning")
+```
+
+## Section 3. Multivariate Outlier Identification
+
+### 3A.Mahalanobis Distance
+
+```{r}
+cat("\n--- 3A. Mahalanobis Distance (chi-sq p < .001) ---\n")
+
+HBAT_complete <- na.omit(HBAT_num)
+maha <- mahalanobis(HBAT_complete,
+                    center = colMeans(HBAT_complete),
+                    cov    = cov(HBAT_complete))
+
+df_maha   <- ncol(HBAT_complete)
+p_values  <- pchisq(maha, df = df_maha, lower.tail = FALSE)
+maha_outliers <- which(p_values < 0.001)
+
+cat("Chi-square critical value (df =", df_maha, ", p < .001):",
+    round(qchisq(0.999, df_maha), 3), "\n")
+
+if (length(maha_outliers) > 0) {
+  maha_results <- data.frame(
+    Row        = maha_outliers,
+    Mahal_D2   = round(maha[maha_outliers], 4),
+    p_value    = round(p_values[maha_outliers], 6)
+  ) %>% arrange(p_value)
+  print(maha_results)
+} else {
+  cat("No multivariate outliers detected via Mahalanobis Distance.\n")
+}
+
+# Scree plot of Mahalanobis distances
+maha_df <- data.frame(Obs = seq_along(maha), D2 = maha)
+print(
+  ggplot(maha_df, aes(x = Obs, y = D2)) +
+    geom_point(aes(color = D2 > qchisq(0.999, df_maha)), size = 1.8) +
+    geom_hline(yintercept = qchisq(0.999, df_maha),
+               linetype = "dashed", color = "red") +
+    scale_color_manual(values = c("black", "red"),
+                       labels = c("Normal", "Outlier"),
+                       name   = NULL) +
+    theme_minimal() +
+    labs(title  = "Mahalanobis Distance Plot",
+         subtitle = "Red dashed line = chi-square critical value (p < .001)",
+         x = "Observation Index", y = "D² (Mahalanobis Distance)")
+)
+```
+
+### 3B. Minimum Covariance Determinant (Robust Mahalanobis)
+
+```{r}
+cat("\n--- 3B. Robust Mahalanobis via MCD (robustbase) ---\n")
+mcd     <- covMcd(HBAT_complete, alpha = 0.75)
+robust_maha <- mahalanobis(HBAT_complete,
+                            center = mcd$center,
+                            cov    = mcd$cov)
+robust_outliers <- which(robust_maha > qchisq(0.975, df_maha))
+cat("Robust outliers (MCD-based, p < .025):", length(robust_outliers), "\n")
+if (length(robust_outliers) > 0) {
+  print(data.frame(Row = robust_outliers,
+                   Robust_D2 = round(robust_maha[robust_outliers], 4)))
+}
+```
+
+### 3C. Bivariate outlier summary
+
+```{r}
+dv  <- "x19"      # <-- replace with your actual DV name
+ivs <- names(HBAT_num)[names(HBAT_num) != dv]
+
+# Function: returns outlier row indices outside 95% ellipse for one IV-DV pair
+get_bivariate_outliers <- function(iv, dv, data) {
+  df <- na.omit(data[, c(iv, dv)])
+  pair_maha <- mahalanobis(df,
+                            center = colMeans(df),
+                            cov    = cov(df))
+  outlier_rows <- which(pair_maha > qchisq(0.95, df = 2))
+  
+  data.frame(
+    IV       = iv,
+    Outliers = if (length(outlier_rows) > 0) {
+                 paste(outlier_rows, collapse = ", ")
+               } else {
+                 "None"
+               }
+  )
+}
+
+# Run across all IVs vs DV and combine into one table
+biv_summary <- do.call(rbind, lapply(ivs, get_bivariate_outliers,
+                                      dv   = dv,
+                                      data = HBAT_num))
+
+cat("\n--- Bivariate Outliers: Each IV vs.", dv, "---\n")
+cat("(Observations outside the 95% confidence ellipse)\n\n")
+print(biv_summary, row.names = FALSE)
+```
+
+## Section 4. Statistical Assumption Tests
+
+### 4A. Normality
+
+```{r}
+cat("\n--- 4A. Normality Tests ---\n")
+cat("H0: Data is normally distributed (p > .05 = not violated)\n\n")
+
+norm_results <- lapply(names(HBAT_num), function(var) {
+  x <- na.omit(HBAT_num[[var]])
+  # Shapiro-Wilk (best for n < 50); Kolmogorov-Smirnov for larger samples
+  sw  <- if (length(x) <= 5000) shapiro.test(x) else NULL
+  ks  <- ks.test(x, "pnorm", mean(x), sd(x))
+  ad  <- nortest::ad.test(x)   # Anderson-Darling
+  sk  <- moments::skewness(x)
+  ku  <- moments::kurtosis(x)
+
+  data.frame(
+    Variable  = var,
+    Skewness  = round(sk, 3),
+    Kurtosis  = round(ku, 3),
+    SW_p      = if (!is.null(sw)) round(sw$p.value, 4) else NA,
+    KS_p      = round(ks$p.value, 4),
+    AD_p      = round(ad$p.value, 4)
+  )
+})
+norm_df <- do.call(rbind, norm_results)
+print(norm_df)
+
+# QQ Plots
+for (var in names(HBAT_num)) {
+  qqnorm(na.omit(HBAT_num[[var]]), main = paste("Q-Q Plot:", var),
+         col = "steelblue", pch = 16)
+  qqline(na.omit(HBAT_num[[var]]), col = "red", lwd = 2)
+}
+```
+
+### 4B. Homoscedasticity
+
+```{r}
+cat("\n--- 4B. Homoscedasticity Tests (on regression model) ---\n")
+cat("H0: Variance of residuals is constant (p > .05 = not violated)\n\n")
+
+# Breusch-Pagan Test
+bp_test <- lmtest::bptest(model)
+cat("Breusch-Pagan Test:\n")
+print(bp_test)
+
+# Levene's Test (variance equality per group — needs a grouping variable)
+# Uncomment and substitute the appropriate categorical variable name:
+# leveneTest(residuals(model) ~ HBAT$x18, data = HBAT)
+
+# White's Test (no linearity assumption required)
+white_test <- lmtest::bptest(model,
+               varformula = ~ fitted(model) + I(fitted(model)^2))
+cat("\nWhite's Test:\n")
+print(white_test)
+
+# Residual vs. Fitted Plot
+plot(model, which = 1,
+     main = "Residuals vs Fitted\n(Funnel shape = heteroscedasticity)")
+plot(model, which = 3,
+     main = "Scale-Location Plot\n(Horizontal line = homoscedasticity)")
+```
+
+**How to read each plot for homoscedasticity:**
+
+The scatterplot and the two marginal histograms work together as a system:
+
+| Element | What to look for | Violation signal |
+|------------------------|------------------------|------------------------|
+| **Scatterplot spread** | Points should be evenly scattered around the red line at all x values | Funnel shape — narrow on one end, wide on the other |
+| **Red SE band** | Shaded area around the fit line should stay roughly equal width | Band that widens or narrows dramatically |
+| **X-axis histogram** | Distribution of the x variable | Heavy skew means variance may not be constant across its range |
+| **Y-axis histogram** | Distribution of the y variable | Heavy skew or bimodal shape suggests unequal variance |
+| **Green ellipse** | Captures the 95% bivariate spread | A very narrow or lopsided ellipse indicates unequal spread |
+
+The marginal histograms are particularly useful because skewed or bimodal distributions on either axis are a leading cause of heteroscedasticity — if one variable is heavily skewed, the variance of the other will typically fan out as it increases, producing the classic funnel pattern in the scatterplot.
+
+```{r}
+# --- Homoscedasticity: Scatterplots with Marginal Histograms for All Variable Pairs ---
+library(ggplot2)
+library(ggExtra)    # for marginal histograms
+library(gridExtra)  # for arranging multiple plots
+
+# Get all unique variable pairs
+var_names <- names(HBAT_num)
+pairs_list <- combn(var_names, 2, simplify = FALSE)
+
+cat("Total variable pairs to plot:", length(pairs_list), "\n")
+
+# Function to build one scatterplot + marginal histograms
+make_marginal_plot <- function(var_x, var_y, data) {
+  df <- data.frame(
+    x = data[[var_x]],
+    y = data[[var_y]]
+  )
+
+  # Base scatterplot with linear fit + SE band
+  p <- ggplot(df, aes(x = x, y = y)) +
+    geom_point(alpha = 0.4, color = "steelblue", size = 1.2) +
+    geom_smooth(method = "lm", color = "red",
+                se = TRUE, linewidth = 0.8) +
+    stat_ellipse(level = 0.95, color = "darkgreen",
+                 linetype = "dashed", linewidth = 0.7) +
+    theme_minimal(base_size = 10) +
+    labs(
+      title = paste(var_x, "vs.", var_y),
+      subtitle = "Uneven spread along fit line = heteroscedasticity",
+      x = var_x,
+      y = var_y
+    )
+
+  # Add marginal histograms with density trendline on each axis
+  ggMarginal(
+    p,
+    #type        = "histogram",   # histogram bars
+    type        = "densigram",   # densigram adds a trend line to the histogram bars
+    #type        = "density",   # density is the trendline only, no histogram bars
+    margins     = "both",        # x and y axis margins
+    size        = 4,             # relative size of margin panels
+    fill        = "steelblue",
+    color       = "purple",
+    alpha       = 0.6,
+    xparams     = list(bins = 20, colour = "red"),
+    yparams     = list(bins = 20)
+  )
+}
+
+# --- Option A: Print each plot individually (good for RMarkdown / PDF output) ---
+for (pair in pairs_list) {
+  print(make_marginal_plot(pair[1], pair[2], HBAT_num))
+}
+
+# --- Option B: Save all plots to a multi-page PDF ---
+pdf("HBAT_homoscedasticity_plots.pdf", width = 7, height = 6)
+for (pair in pairs_list) {
+  print(make_marginal_plot(pair[1], pair[2], HBAT_num))
+}
+dev.off()
+cat("Plots saved to HBAT_homoscedasticity_plots.pdf\n")
+```
+
+### 4C. Linearity
+
+**How to interpret the plots:**
+
+**Component + Residual Plots (crPlots)**
+
+One panel is produced per IV. Each panel has two lines:
+
+| Line                       | What it shows                      |
+|----------------------------|------------------------------------|
+| **Pink/dashed line**       | The linear fit for that IV         |
+| **Blue/solid curved line** | The actual (smoothed) relationship |
+
+-   **Lines overlap closely** → relationship with DV is linear ✓
+
+-   **Blue line curves away** from the pink line → that specific IV has a nonlinear relationship with the DV ⚠
+
+-   Look at each panel independently — one IV can be nonlinear while others are fine
+
+-   A U-shape or S-shape in the blue line is the most common nonlinearity pattern
+
+**Added-Variable Plots (avPlots)**
+
+One panel per IV. Each plot shows the relationship between that IV and the DV **after removing the influence of all other IVs.**
+
+| What you see | What it means |
+|------------------------------------|------------------------------------|
+| Points scattered around a **straight diagonal line** | Linear relationship for that IV ✓ |
+| Points curving around the line | Nonlinearity for that IV ⚠ |
+| Points clustered at one end | Restricted range — hard to assess linearity |
+| **One point far from the line** | High-leverage outlier on that IV |
+| **Flat line (slope ≈ 0)** | That IV adds no unique predictive value after controlling for others |
+
+**Reading them together — decision guide:**
+
+| Rainbow | RESET | crPlots | avPlots | Conclusion |
+|---------------|---------------|---------------|---------------|---------------|
+| p \> .05 | p \> .05 | Lines overlap | Straight | Linearity holds ✓ |
+| p \> .05 | p \< .05 | One panel curves | Slight curve | Mild nonlinearity — inspect that IV |
+| p \< .05 | p \< .05 | Multiple panels curve | Clear curves | Nonlinearity confirmed — consider transformations ⚠ |
+
+If a violation is confirmed, common remedies are log, square root, or squared transformations on the offending IV, or adding a polynomial term (e.g., `I(x^2)`) to the model formula.
+
+```{r}
+cat("\n--- 4C. Linearity / Nonlinearity Tests ---\n")
+cat("H0: For both Rainbow and RESET tests, relationship between X and Y is linear (p > .05 = not violated)\n\n")
+
+# Rainbow Test — tests for nonlinearity
+rain_test <- lmtest::raintest(model)
+cat("Rainbow Test for Nonlinearity:\n")
+print(rain_test)
+
+# RESET Test (Ramsey) — detects omitted nonlinear terms
+reset_test <- lmtest::resettest(model, power = 2:3, type = "fitted")
+cat("\nRamsey RESET Test:\n")
+print(reset_test)
+
+# Component + Residual (Partial Residual) Plots
+car::crPlots(model, main = "Component + Residual Plots\n(Nonlinearity = curve deviates from line)")
+
+# Added-variable plots (partial regression plots)
+car::avPlots(model, main = "Added-Variable Plots")
+
+# Q-Q plot of residuals for normality of error terms
+plot(model, which = 2,
+     main = "Normal Q-Q of Residuals\n(Deviation from line = non-normality)")
+```
+
+### 4D. Independence (Uncorrelated / No Autocorrelation)
+
+**Interpreting the plots**
+
+**ACF Plot (Autocorrelation Function)**
+
+Vertical bars (spikes) at each lag number. A dashed blue band marks the 95% confidence boundary.
+
+| What you see | What it means |
+|------------------------------------|------------------------------------|
+| **All bars inside the blue band** | No autocorrelation at any lag ✓ |
+| **Bar at lag 1 outside the band** | First-order autocorrelation — most common violation ⚠ |
+| **Multiple bars outside the band** | Systematic pattern across multiple lags ⚠ |
+| **Bars gradually declining** | Autoregressive pattern in residuals ⚠ |
+| **Bars alternating +/−** | Negative autocorrelation — residuals oscillate ⚠ |
+| **Spike at a seasonal lag (e.g., 12)** | Seasonal pattern in the data ⚠ |
+
+-   Lag 0 is always 1.0 and can be ignored — it is simply each observation correlated with itself
+
+------------------------------------------------------------------------
+
+**PACF Plot (Partial Autocorrelation Function)**
+
+Same visual structure as ACF but controls for intervening lags — shows the **direct** relationship at each lag after removing the effect of shorter lags.
+
+| What you see | What it means |
+|------------------------------------|------------------------------------|
+| **Spike only at lag 1, then drops off** | AR(1) process — first-order autocorrelation |
+| **Spikes at lags 1 and 2, then drops off** | AR(2) process — second-order autocorrelation |
+| **Gradual decay across many lags** | Moving average process in residuals |
+| **All bars inside the band** | No autocorrelation ✓ |
+
+-   Use ACF and PACF **together** — ACF tells you *that* a pattern exists, PACF tells you *how many lags* are driving it
+
+------------------------------------------------------------------------
+
+**6. Residuals vs. Observation Order Plot**
+
+A line graph of residuals plotted sequentially by row number.
+
+| What you see | What it means |
+|------------------------------------|------------------------------------|
+| **Points randomly scattered around zero** | Residuals are independent ✓ |
+| **Runs of positive then negative values** | Positive autocorrelation — residuals cluster ⚠ |
+| **Rapid alternating +/− pattern** | Negative autocorrelation — residuals oscillate ⚠ |
+| **Trend drifting upward or downward** | Systematic drift — non-stationarity ⚠ |
+| **One section with larger spread** | Heteroscedasticity in addition to autocorrelation ⚠ |
+
+------------------------------------------------------------------------
+
+**Reading them all together — decision guide:**
+
+| DW | BG | Ljung-Box | ACF/PACF | Order Plot | Conclusion |
+|------------|------------|------------|------------|------------|------------|
+| ≈2, p\>.05 | p\>.05 | p\>.05 | All bars inside band | Random scatter | Independence holds ✓ |
+| \<1.5, p\<.05 | p\<.05 | p\<.05 | Spike at lag 1 | Clustering runs | First-order autocorrelation ⚠ |
+| ≈2, p\>.05 | p\<.05 | p\<.05 | Spikes at lags 2–3 | Subtle pattern | Higher-order autocorrelation ⚠ |
+| Any | Any | p\<.05 | Multiple spikes | Drifting trend | Complex dependence — investigate data structure ⚠ |
+
+------------------------------------------------------------------------
+
+**If a violation is confirmed, common remedies are:**
+
+-   Add a **lagged variable** to the model to absorb the autocorrelated structure
+
+-   Use **GLS (Generalized Least Squares)** via `nlme::gls()` which directly models the error correlation structure
+
+-   Apply a **Cochrane-Orcutt correction** via `orcutt::cochrane.orcutt()` for AR(1) processes
+
+-   Check whether a **missing IV** is the true cause — omitted variables often induce apparent autocorrelation in residuals
+
+```{r}
+cat("\n--- 4D. Independence of Residuals Tests ---\n")
+cat("H0: Residuals are independent / uncorrelated (p > .05 = not violated)\n\n")
+
+# Durbin-Watson Test (primary test for autocorrelation)
+dw_test <- lmtest::dwtest(model)
+cat("Durbin-Watson Test:\n")
+print(dw_test)
+cat("DW Interpretation: DW ≈ 2 = no autocorrelation; <1 or >3 = concern\n\n")
+
+# Breusch-Godfrey Test (more general — handles higher-order autocorrelation)
+bg_test <- lmtest::bgtest(model, order = 2)
+cat("Breusch-Godfrey Test (order = 2):\n")
+print(bg_test)
+cat("BG Interpretation: H0: No serial correlation up to specific order of lags.")
+cat("p > .05, keep H0, no autocorrelation")
+cat("More flexible than DW because it tests multiple lags simultaneously and works with lagged dependent variables — if DW and BG disagree, trust BG")
+
+# Ljung-Box Test on residuals
+lb_test <- Box.test(residuals(model), lag = 10, type = "Ljung-Box")
+cat("\nLjung-Box Test (lag = 10):\n")
+print(lb_test)
+cat("Ljung-Box Interpretation: H0: Residuals are independently distributed across all lags tested")
+cat("p > .05, keep H0, no residuals are independent")
+cat("Tests up to lag 10 simultaneously — useful for detecting longer-range dependence that DW and BG might miss")
+
+# Residual autocorrelation plots
+acf(residuals(model),  main = "ACF of Residuals\n(Bars outside bands = autocorrelation)")
+pacf(residuals(model), main = "PACF of Residuals")
+
+# Residuals over observation order (index plot)
+plot(residuals(model), type = "o", pch = 16, col = "steelblue",
+     main = "Residuals vs. Observation Order",
+     xlab = "Observation Index", ylab = "Residual")
+abline(h = 0, col = "red", lty = 2)
+```
+
+##Section 5. Summary Dashboard
+
+```{r}
+summary_table <- data.frame(
+  Test = c(
+    "Shapiro-Wilk (Normality)",
+    "Breusch-Pagan (Homoscedasticity)",
+    "White's Test (Homoscedasticity)",
+    "Rainbow Test (Linearity)",
+    "RESET Test (Linearity)",
+    "Durbin-Watson (Independence)",
+    "Breusch-Godfrey (Independence)"
+  ),
+  Statistic = c(
+    paste0("W = ", round(shapiro.test(residuals(model))$statistic, 4)),
+    paste0("BP = ", round(bp_test$statistic, 4)),
+    paste0("BP = ", round(white_test$statistic, 4)),
+    paste0("F = ",  round(rain_test$statistic, 4)),
+    paste0("F = ",  round(reset_test$statistic, 4)),
+    paste0("DW = ", round(dw_test$statistic, 4)),
+    paste0("LM = ", round(bg_test$statistic, 4))
+  ),
+  p_value = c(
+    round(shapiro.test(residuals(model))$p.value, 4),
+    round(bp_test$p.value, 4),
+    round(white_test$p.value, 4),
+    round(rain_test$p.value, 4),
+    round(reset_test$p.value, 4),
+    round(dw_test$p.value, 4),
+    round(bg_test$p.value, 4)
+  ),
+  Violated = c(
+    ifelse(shapiro.test(residuals(model))$p.value < .05, "YES ⚠", "NO ✓"),
+    ifelse(bp_test$p.value < .05,    "YES ⚠", "NO ✓"),
+    ifelse(white_test$p.value < .05, "YES ⚠", "NO ✓"),
+    ifelse(rain_test$p.value < .05,  "YES ⚠", "NO ✓"),
+    ifelse(reset_test$p.value < .05, "YES ⚠", "NO ✓"),
+    ifelse(dw_test$p.value < .05,    "YES ⚠", "NO ✓"),
+    ifelse(bg_test$p.value < .05,    "YES ⚠", "NO ✓")
+  )
+)
+print(summary_table, row.names = FALSE)
+```
