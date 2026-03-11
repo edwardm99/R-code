@@ -29,8 +29,8 @@ Section 5 prints a clean summary table showing which assumptions are violated, w
 
 ```{r}
 # --- INSTALL & LOAD REQUIRED PACKAGES ----------------------------------------
-packages <- c("tidyverse", "car", "MVN", "lmtest", "nortest", "moments",
-              "ggplot2", "GGally", "ggExtra", "olsrr", "tseries", "robustbase")
+packages <- c("tidyverse", "car", "MVN", "lmtest", "nortest", "moments","haven",
+              "ggplot2", "GGally", "ggExtra", "olsrr", "psych", "tseries", "robustbase")
 
 installed <- packages %in% rownames(installed.packages())
 if (any(!installed)) install.packages(packages[!installed])
@@ -40,7 +40,7 @@ lapply(packages, library, character.only = TRUE)
 # --- LOAD DATASET ------------------------------------------------------------
 HBAT <- read_sav("/Users/morrisoe/Library/CloudStorage/OneDrive-PaceUniversity/DPS876/HBAT/HBAT.sav")
 #HBAT_num <- HBAT %>% select(where(is.float))
-HBAT_num <- subset(HBAT, select = -c(x1, x2, x3, x4, x5, x20, x21, x22, x23))
+HBAT_num <- subset(HBAT, select = -c(x1, x2, x3, x4, x5, x23))
 cat("=============================================================\n")
 cat("  HBAT DATASET OVERVIEW\n")
 cat("=============================================================\n")
@@ -429,6 +429,7 @@ norm_results <- lapply(names(HBAT_num), function(var) {
 })
 norm_df <- do.call(rbind, norm_results)
 print(norm_df)
+
 
 # QQ Plots
 for (var in names(HBAT_num)) {
